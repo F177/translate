@@ -1,0 +1,21 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.cache/
+
+# Everything in output/ is runtime-generated (uploads, TTS/demucs caches, generated
+# audio, saved projects, test artifacts) -- none of it is project source, and some of
+# it (uploaded videos, cached background audio) gets large fast.
+output/*
+!output/.gitkeep
+
+samples/reference/*.wav
+!samples/reference/.gitkeep
+
+# Local source video(s) used for testing -- large binary media, not project source.
+source/*
+!source/.gitkeep
+
+# Claude Code's own local session/tool state, not part of the project.
+.claude/
