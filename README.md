@@ -56,6 +56,34 @@ models are gated on HuggingFace, so you need to:
 Without this, the plain single-voice pipeline (`run_pipeline.py`, or the UI checkbox unticked)
 still works fully offline with no token needed.
 
+### Optional: LLM-based translation (recommended -- see below for the offline fallback)
+
+`translate_text()` in `pipeline_lib.py` prefers an LLM over the local NLLB model for
+noticeably more natural, spoken-register translations (explicit Brazilian Portuguese
+when targeting `pt`, context-aware, duration-aware). It tries, in order:
+
+1. **Ollama**, if reachable at `http://localhost:11434` (override with `OLLAMA_BASE_URL`).
+   Install it, then pull a model:
+   ```powershell
+   ollama pull llama3.2:3b
+   ```
+   `OLLAMA_MODEL` in `.env` overrides the model (default `llama3.2:3b`).
+
+   **If you have an NVIDIA GPU already running VoxCPM2 (see the VRAM note in
+   CLAUDE.md), force Ollama to CPU-only** -- tested on a 6GB card, Ollama's default GPU
+   auto-offload competed with a resident VoxCPM2 for the same tight VRAM and was
+   dramatically *slower* as a result than pure CPU. Set this once (applies whether
+   Ollama is later launched by its own tray app or manually):
+   ```powershell
+   [Environment]::SetEnvironmentVariable("OLLAMA_LLM_LIBRARY", "cpu", "User")
+   ```
+   then restart Ollama (or your machine) for it to take effect.
+2. **Groq** (free tier, serves open-source models -- no local install), if `GROQ_API_KEY`
+   is set in `.env`. `GROQ_MODEL` overrides the model (default
+   `llama-3.3-70b-versatile`). Get a free key at https://console.groq.com/keys.
+3. **NLLB-200** (fully offline, no setup) if neither of the above is reachable -- the
+   tool keeps working with zero configuration, just with more literal translations.
+
 ## Web UI
 
 ```powershell

@@ -7,6 +7,7 @@ pyannote/speaker-diarization-3.1 and pyannote/segmentation-3.0 models. Put it in
     HF_TOKEN=hf_xxxxxxxx
 """
 
+import gc
 import json
 import os
 import re
@@ -23,6 +24,7 @@ if sys.platform == "win32":
         os.add_dll_directory(str(_torch_lib_dir))
 
 import numpy as np
+import requests
 import torch
 from voxcpm import VoxCPM
 
@@ -321,6 +323,34 @@ def get_diarization_pipeline():
     return _diarization_pipeline
 
 
+def _log_vram(label: str) -> None:
+    if not torch.cuda.is_available():
+        return
+    free_bytes, total_bytes = torch.cuda.mem_get_info()
+    print(f"[VRAM] {label}: {free_bytes / 1e9:.2f} GB free / {total_bytes / 1e9:.2f} GB total")
+
+
+def release_transcription_models() -> None:
+    """Drops the whisper/diarization singletons and frees their CUDA allocations, once
+    transcription/diarization work is done and before VoxCPM2 is loaded for synthesis --
+    both are GPU-resident and otherwise stay loaded for the rest of the process,
+    competing with VoxCPM2 for this project's tight 6GB VRAM budget (see CLAUDE.md).
+    Both getters stay lazy, so a later call just reloads on demand.
+
+    Only effective if the caller doesn't also keep a local reference to either model
+    alive past its last use (e.g. binding `get_whisper_model()`'s return value to a name,
+    or keeping the generator `.transcribe()` returns around after exhausting it) --
+    gc.collect() can't free an object something else still points to."""
+    global _whisper_model, _diarization_pipeline
+    _log_vram("before releasing transcription models")
+    _whisper_model = None
+    _diarization_pipeline = None
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    _log_vram("after releasing transcription models")
+
+
 def extract_audio_waveform(path: str, target_sr: int = 16000, layout: str = "mono") -> tuple[torch.Tensor, int]:
     """Decode any audio/video file's audio track to a waveform tensor via PyAV, avoiding
     a dependency on a separately installed ffmpeg CLI binary. layout="mono" (the
@@ -413,133 +443,299 @@ def resolve_lang_code(code: str) -> str:
     return NLLB_LANG_CODES[code]
 
 
-# NLLB-200 only has one Portuguese code ("por_Latn", no pt-BR/pt-PT split) and its output
-# is a genuine mix of both variants sentence-to-sentence -- e.g. "Estou assistindo" (BR)
-# next to "Tens de ver isto, é muito fixe" (PT-PT "tu" conjugation + PT-PT slang) in the
-# same batch, confirmed by testing several sentences through it. Since the UI only offers
-# a single "pt" target and this project's content/audience is Brazilian, _brazilianize()
-# nudges the output toward pt-BR after translation: swaps the PT-PT "estar a + infinitive"
-# continuous tense for the pt-BR gerund ("está a correr" -> "está correndo"), and replaces
-# a curated set of unambiguous PT-PT-only vocabulary and "tu"-form verb conjugations with
-# their pt-BR equivalents. It's necessarily incomplete (full tu->você reconjugation would
-# need a real Portuguese conjugator), but covers the constructions that showed up in
-# testing and is safe by construction: every substitution is either a mechanical suffix
-# rule or a word/phrase that essentially never appears in genuine pt-BR text.
-_GERUND_SUFFIX = {"ar": "ando", "er": "endo", "ir": "indo"}
-_ESTAR_FORMS = [
-    "estou", "estás", "está", "estamos", "estão",
-    "estava", "estavas", "estávamos", "estavam",
-    "estive", "estiveste", "esteve", "estivemos", "estiveram",
-    "estar", "estarei", "estarás", "estará", "estaremos", "estarão",
-    "estaria", "estarias", "estaríamos", "estariam",
-]
-_PROGRESSIVE_RE = re.compile(
-    r"\b(" + "|".join(_ESTAR_FORMS) + r")\s+a\s+([a-zà-ú]+)(ar|er|ir)\b", re.IGNORECASE
-)
+# --- LLM-based translation (Ollama local-first, Groq free-tier fallback, NLLB as the
+# --- final offline-only safety net) -------------------------------------------------
+#
+# Replaces the old NLLB-only path (and its _brazilianize() regex patch, which existed
+# only to paper over NLLB's inability to produce consistent Brazilian Portuguese). An
+# LLM prompted directly for natural, spoken Brazilian Portuguese makes that patch moot.
+# Also adds: duration-aware phrasing (3 candidates generated, the one whose estimated
+# spoken length is closest to the segment's real on-screen time is kept), previous/next
+# sentence context, and a per-video terminology dict for name/term consistency.
+#
+# GPU note (see CLAUDE.md's VRAM section): tested on this project's 6GB card, Ollama's
+# default GPU auto-offload competed with a resident VoxCPM2 for the same tight VRAM and
+# was dramatically SLOWER as a result (partial GPU/CPU split thrashing: ~95s for a
+# 3-token reply) than forcing pure CPU inference (~7s for the same reply, 0 VRAM used).
+# Set OLLAMA_LLM_LIBRARY=cpu (as a persistent environment variable, so it applies
+# whether Ollama is launched by its own tray app or manually) before relying on this.
 
-# PT-PT -> pt-BR. Word-level entries are matched whole-word (case-insensitive); phrases
-# are matched literally. Deliberately excludes ambiguous words that also mean something
-# else in Portuguese generally (e.g. "rato" = mouse/rat, "renda" = lace/income) so this
-# never mis-translates unrelated content.
-_PT_PT_TO_BR = {
-    "autocarro": "ônibus", "autocarros": "ônibus",
-    "comboio": "trem", "comboios": "trens",
-    "telemóvel": "celular", "telemóveis": "celulares",
-    "casa de banho": "banheiro", "quarto de banho": "banheiro",
-    "pequeno-almoço": "café da manhã", "pequeno almoço": "café da manhã",
-    "fixe": "legal", "giro": "legal", "gira": "legal",
-    "betão": "concreto", "frigorífico": "geladeira", "ecrã": "tela",
-    "ficheiro": "arquivo", "ficheiros": "arquivos",
-    "sandes": "sanduíche", "sumo": "suco", "gelado": "sorvete",
-    "chávena": "xícara", "talho": "açougue", "autoclismo": "descarga",
-    "bicha": "fila",
-    "constipado": "resfriado", "constipada": "resfriada", "constipação": "resfriado",
-    # "casa de banho"/"sandes"/"constipação" switch grammatical gender in the pt-BR
-    # replacement (feminine -> masculine noun), so a preceding article/preposition would
-    # otherwise be left disagreeing (e.g. "a casa de banho" -> "a banheiro"). These
-    # longer entries take priority (the lookup is sorted longest-first) and carry the
-    # corrected article along with the noun.
-    "a casa de banho": "o banheiro", "à casa de banho": "ao banheiro",
-    "na casa de banho": "no banheiro", "da casa de banho": "do banheiro",
-    "para a casa de banho": "para o banheiro", "uma casa de banho": "um banheiro",
-    "a sandes": "o sanduíche", "as sandes": "os sanduíches", "uma sandes": "um sanduíche",
-    "a constipação": "o resfriado", "uma constipação": "um resfriado",
-    # "tu" pronoun/verb forms -> "você" forms (most frequent verbs only -- see note above)
-    "tu": "você", "teu": "seu", "tua": "sua", "teus": "seus", "tuas": "suas", "contigo": "com você",
-    "tens": "tem", "tinhas": "tinha", "tiveste": "teve",
-    "queres": "quer", "querias": "queria", "quiseste": "quis",
-    "podes": "pode", "podias": "podia", "pudeste": "pôde",
-    "sabes": "sabe", "sabias": "sabia", "soubeste": "soube",
-    "vais": "vai", "ias": "ia",
-    "fazes": "faz", "fazias": "fazia", "fizeste": "fez",
-    "dizes": "diz", "dizias": "dizia", "disseste": "disse",
-    "vês": "vê", "vias": "via", "viste": "viu",
-    "dás": "dá", "davas": "dava", "deste": "deu",
-    "vens": "vem", "vinhas": "vinha", "vieste": "veio",
-    "pões": "põe", "punhas": "punha", "puseste": "pôs",
-    "és": "é", "eras": "era", "foste": "foi",
-    "achas": "acha", "achavas": "achava",
-    "gostas": "gosta", "gostavas": "gostava",
-    "precisas": "precisa", "precisavas": "precisava",
-    "deves": "deve", "devias": "devia",
-    "consegues": "consegue", "conseguias": "conseguia",
-    "ficas": "fica", "ficavas": "ficava",
-    # Pre-1990-orthographic-agreement (Portugal-only) spellings that keep a silent
-    # consonant Brazilian spelling always drops -> the Brazilian spelling. Only the
-    # handful of high-confidence, unambiguous examples -- this class of word-by-word
-    # spelling difference is inconsistent enough (e.g. some words went the other way)
-    # that guessing a general rule would risk introducing wrong spellings.
-    "acção": "ação", "acções": "ações", "reacção": "reação", "reacções": "reações",
-    "direcção": "direção", "direcções": "direções",
-    "objecto": "objeto", "objectos": "objetos", "objectivo": "objetivo", "objectivos": "objetivos",
-    "adopção": "adoção", "óptimo": "ótimo", "óptima": "ótima",
-    "actual": "atual", "actualmente": "atualmente", "actualização": "atualização",
-    "eléctrico": "elétrico", "eléctrica": "elétrica",
-    "contacto": "contato", "contactar": "contatar",
-    "factor": "fator", "factores": "fatores",
-    "colecção": "coleção", "colecções": "coleções",
-    "protecção": "proteção", "selecção": "seleção",
-    "correcto": "correto", "correcta": "correta",
+_WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
+
+# Rough calibration constant (syllables/second at a normal, unhurried spoken pace) --
+# not derived from measuring real VoxCPM2 output, just a reasonable estimate for
+# picking between candidate translations without synthesizing all of them first (per
+# the explicit ask: "not by synthesizing, for now"). Revisit if real synthesized
+# durations turn out to consistently disagree with this heuristic.
+SYLLABLES_PER_SECOND = 4.5
+
+
+def _estimate_syllables(word: str) -> int:
+    """Vowel-group counting -- a rough syllable-count heuristic. Most reliable for
+    Latin-script phonetic languages (Portuguese, Spanish, Italian, French); a crude but
+    harmless overestimate/underestimate elsewhere (non-alphabetic scripts, English's
+    many silent letters)."""
+    word = word.lower()
+    vowels = "aeiouáéíóúâêîôûãõàèìòùäëïöüy"
+    count = 0
+    prev_was_vowel = False
+    for ch in word:
+        is_vowel = ch in vowels
+        if is_vowel and not prev_was_vowel:
+            count += 1
+        prev_was_vowel = is_vowel
+    return max(count, 1)
+
+
+def _estimate_spoken_seconds(text: str, syllables_per_second: float = SYLLABLES_PER_SECOND) -> float:
+    words = _WORD_RE.findall(text)
+    if not words:
+        return 0.0
+    return sum(_estimate_syllables(w) for w in words) / syllables_per_second
+
+
+_LANGUAGE_NAMES = {
+    "en": "English", "pt": "Brazilian Portuguese", "es": "Spanish", "fr": "French",
+    "de": "German", "it": "Italian", "ja": "Japanese", "ko": "Korean", "zh": "Chinese",
+    "ru": "Russian", "ar": "Arabic", "hi": "Hindi", "nl": "Dutch", "pl": "Polish",
+    "tr": "Turkish", "vi": "Vietnamese",
 }
-# Longest phrases first, so e.g. "casa de banho" matches before a stray "casa" would (it
-# wouldn't here since "casa" alone isn't in the dict, but this keeps the rule general).
-_PT_PT_RE = re.compile(
-    r"\b(" + "|".join(re.escape(k) for k in sorted(_PT_PT_TO_BR, key=len, reverse=True)) + r")\b",
-    re.IGNORECASE,
-)
 
 
-def _match_case(original: str, replacement: str) -> str:
-    if original.isupper():
-        return replacement.upper()
-    if original[:1].isupper():
-        return replacement[:1].upper() + replacement[1:]
-    return replacement
+def _language_name(code: str) -> str:
+    code = (code or "").strip().lower()
+    return _LANGUAGE_NAMES.get(code, code)
 
 
-def _brazilianize(text: str) -> str:
-    def gerund_sub(m: re.Match) -> str:
-        estar_form, stem, ending = m.group(1), m.group(2), m.group(3)
-        return f"{estar_form} {stem}{_GERUND_SUFFIX[ending.lower()]}"
+def _build_translation_prompt(
+    text: str,
+    from_lang: str,
+    to_lang: str,
+    context: tuple[str | None, str | None] | None,
+    target_seconds: float | None,
+    terminology: dict[str, str] | None,
+) -> str:
+    lines = [
+        "You are a professional audiovisual translator preparing dialogue for dubbing.",
+        f"Translate the sentence below from {_language_name(from_lang)} to {_language_name(to_lang)}.",
+        "Prefer natural, spoken, conversational register -- how a real person would "
+        "actually say this aloud -- over a stiff, literal translation.",
+    ]
+    if to_lang.strip().lower() == "pt":
+        lines.append(
+            "Use Brazilian Portuguese (pt-BR) specifically: pt-BR vocabulary, grammar "
+            '(e.g. gerund continuous tense "fazendo" not "a fazer", "você" address), '
+            "and spelling -- not European Portuguese."
+        )
+    prev_sentence, next_sentence = context if context else (None, None)
+    if prev_sentence or next_sentence:
+        lines.append(
+            "For context only -- translate ONLY the sentence marked below, not these: "
+            f"the sentence right before it was {prev_sentence!r} and the one right "
+            f"after is {next_sentence!r}. Use them only to resolve ambiguity, pronouns, "
+            "or tone."
+        )
+    if terminology:
+        lines.append(
+            "Use these exact established translations for these recurring terms if "
+            f"they appear: {json.dumps(terminology, ensure_ascii=False)}"
+        )
+    if target_seconds and target_seconds > 0:
+        lines.append(
+            f"This will be spoken aloud and should take about {target_seconds:.1f} "
+            "seconds at a normal speaking pace -- prefer more concise phrasing if the "
+            "natural translation would run noticeably longer, and vice versa if it "
+            "would run much shorter."
+        )
+    lines.append(f"\nSentence to translate: {text!r}")
+    lines.append(
+        "\nRespond with ONLY a JSON object of this exact shape, no markdown fences, no "
+        "commentary:\n"
+        '{"candidates": ["<candidate 1>", "<candidate 2>", "<candidate 3>"], '
+        '"terminology": {"<source term>": "<target rendering>"}}\n'
+        "Give 3 meaningfully different candidate translations, not trivial rewordings. "
+        '"terminology" should map any proper nouns (names, places) or recurring terms '
+        "you translated to how you rendered them -- an empty object if none are worth "
+        "tracking for consistency."
+    )
+    return "\n".join(lines)
 
-    text = _PROGRESSIVE_RE.sub(gerund_sub, text)
-    text = _PT_PT_RE.sub(lambda m: _match_case(m.group(0), _PT_PT_TO_BR[m.group(0).lower()]), text)
-    return text
+
+_JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```\s*$", re.MULTILINE)
 
 
-def translate_text(text: str, from_lang: str, to_lang: str) -> str:
-    if not text.strip():
-        return ""
+def _parse_llm_translation_response(raw_text: str) -> tuple[list[str], dict[str, str]]:
+    cleaned = _JSON_FENCE_RE.sub("", raw_text.strip()).strip()
+    data = json.loads(cleaned)
+    candidates = data.get("candidates")
+    if not isinstance(candidates, list):
+        raise ValueError(f"LLM response had no 'candidates' list: {raw_text!r}")
+    candidates = [str(c).strip() for c in candidates if str(c).strip()]
+    if not candidates:
+        raise ValueError(f"LLM response's candidates were all empty: {raw_text!r}")
+    terminology = data.get("terminology")
+    if not isinstance(terminology, dict):
+        terminology = {}
+    return candidates, {str(k): str(v) for k, v in terminology.items()}
+
+
+def _select_best_candidate(candidates: list[str], target_seconds: float | None) -> str:
+    if not target_seconds or target_seconds <= 0:
+        return candidates[0]
+    return min(candidates, key=lambda c: abs(_estimate_spoken_seconds(c) - target_seconds))
+
+
+# Low temperature: this is a structured-extraction/precise-rewording task (exact names,
+# exact JSON shape), not creative writing -- a real test run at the default temperature
+# both mangled a name ("Royce Moser" -> "Joce") and reversed the terminology mapping
+# direction. num_predict is set explicitly because Ollama's /api/chat default output
+# budget is small enough to truncate 3 candidates + a terminology object mid-JSON
+# (confirmed: a real call failed to parse for exactly this reason before this was added).
+_LLM_TEMPERATURE = 0.2
+_LLM_MAX_OUTPUT_TOKENS = 800
+
+
+def _call_ollama(prompt: str, base_url: str, model: str) -> str:
+    resp = requests.post(
+        f"{base_url}/api/chat",
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": _LLM_TEMPERATURE, "num_predict": _LLM_MAX_OUTPUT_TOKENS},
+        },
+        timeout=120,
+    )
+    resp.raise_for_status()
+    return resp.json()["message"]["content"]
+
+
+def _call_groq(prompt: str, model: str, api_key: str) -> str:
+    resp = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": _LLM_TEMPERATURE,
+            "max_tokens": _LLM_MAX_OUTPUT_TOKENS,
+        },
+        timeout=30,
+    )
+    resp.raise_for_status()
+    return resp.json()["choices"][0]["message"]["content"]
+
+
+_llm_backend = "unchecked"  # sentinel: distinguishes "not checked yet" from "checked, none available" (None)
+
+
+def _detect_llm_backend():
+    """Checks once per process (cached) which LLM translation backend is available,
+    preferring local Ollama (matches this project's offline-first design, see
+    CLAUDE.md) over the free-tier Groq API key. Returns (backend_name, config) or None
+    if neither is reachable -- translate_text() then uses NLLB, so the tool keeps
+    working fully offline with zero setup."""
+    global _llm_backend
+    if _llm_backend != "unchecked":
+        return _llm_backend
+
+    ollama_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+    try:
+        if requests.get(f"{ollama_url}/api/tags", timeout=2).ok:
+            _llm_backend = ("ollama", {"base_url": ollama_url, "model": os.environ.get("OLLAMA_MODEL", "llama3.2:3b")})
+            return _llm_backend
+    except requests.RequestException:
+        pass
+
+    from dotenv import load_dotenv
+
+    load_dotenv(ROOT / ".env")
+    groq_key = os.environ.get("GROQ_API_KEY")
+    if groq_key:
+        _llm_backend = ("groq", {"api_key": groq_key, "model": os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")})
+        return _llm_backend
+
+    _llm_backend = None
+    return None
+
+
+def _translate_with_llm(
+    backend: tuple[str, dict],
+    text: str,
+    from_lang: str,
+    to_lang: str,
+    context: tuple[str | None, str | None] | None,
+    target_seconds: float | None,
+    terminology: dict[str, str] | None,
+) -> str:
+    name, config = backend
+    prompt = _build_translation_prompt(text, from_lang, to_lang, context, target_seconds, terminology)
+    raw = _call_ollama(prompt, config["base_url"], config["model"]) if name == "ollama" else _call_groq(
+        prompt, config["model"], config["api_key"]
+    )
+    candidates, new_terminology = _parse_llm_translation_response(raw)
+    if terminology is not None:
+        terminology.update(new_terminology)
+    return _select_best_candidate(candidates, target_seconds)
+
+
+def _translate_with_nllb(text: str, from_lang: str, to_lang: str) -> str:
+    """Offline-only fallback, used when no LLM backend is reachable (or an LLM call
+    fails). NLLB-200 only has one Portuguese code ("por_Latn", no pt-BR/pt-PT split);
+    output quality here is noticeably behind the LLM path (this is the safety net, not
+    the primary path)."""
     model, tokenizer = get_translation_model()
     target_code = resolve_lang_code(to_lang)
     tokenizer.src_lang = resolve_lang_code(from_lang)
     forced_bos_token_id = tokenizer.convert_tokens_to_ids(target_code)
     inputs = tokenizer(text, return_tensors="pt")
     out = model.generate(**inputs, forced_bos_token_id=forced_bos_token_id, max_new_tokens=400)
-    translated = tokenizer.batch_decode(out, skip_special_tokens=True)[0]
-    if target_code == "por_Latn":
-        translated = _brazilianize(translated)
-    return translated
+    return tokenizer.batch_decode(out, skip_special_tokens=True)[0]
+
+
+_no_llm_backend_warned = False
+
+
+def translate_text(
+    text: str,
+    from_lang: str,
+    to_lang: str,
+    context: tuple[str | None, str | None] | None = None,
+    target_seconds: float | None = None,
+    terminology: dict[str, str] | None = None,
+) -> str:
+    """Translates text, from_lang -> to_lang, preferring an LLM backend (Ollama, then
+    Groq) over NLLB (see _detect_llm_backend). context, if given, is
+    (previous_sentence, next_sentence) from the source transcript, used only to help
+    the LLM resolve ambiguity -- ignored by the NLLB fallback. target_seconds, if
+    given, asks the LLM for a rendering that takes about that long to say aloud, and
+    picks the closest of 3 generated candidates by an estimated spoken duration (see
+    _estimate_spoken_seconds) -- also ignored by NLLB. terminology, if given, is a
+    dict the caller owns and reuses across calls for the same video: consulted for
+    established renderings and updated in place with any new ones the LLM reports, so
+    names/recurring terms stay consistent across a whole video's segments without a
+    separate extraction pass."""
+    if not text.strip():
+        return ""
+
+    backend = _detect_llm_backend()
+    if backend is not None:
+        try:
+            return _translate_with_llm(backend, text, from_lang, to_lang, context, target_seconds, terminology)
+        except Exception as e:
+            print(f"LLM translation failed ({e}), falling back to NLLB for this segment.")
+    else:
+        global _no_llm_backend_warned
+        if not _no_llm_backend_warned:
+            print(
+                "No LLM translation backend available (Ollama unreachable at "
+                f"{os.environ.get('OLLAMA_BASE_URL', 'http://localhost:11434')}, no "
+                "GROQ_API_KEY in .env) -- using NLLB for this session."
+            )
+            _no_llm_backend_warned = True
+
+    return _translate_with_nllb(text, from_lang, to_lang)
 
 
 def assign_speaker(diarization, start: float, end: float) -> str:
@@ -905,16 +1101,17 @@ def transcribe_to_segments(
             progress_cb(fraction, desc)
 
     report(0.1, "Transcribing...")
-    whisper = get_whisper_model()
-    segments, info = whisper.transcribe(video_path, beam_size=5, vad_filter=True, word_timestamps=True)
+    segments, info = get_whisper_model().transcribe(
+        video_path, beam_size=5, vad_filter=True, word_timestamps=True
+    )
     whisper_segments = list(segments)
+    del segments  # an exhausted faster-whisper generator can still hold the model alive
 
     block_assignments = []  # (start, end, voice)
     if auto_detect_speakers:
         report(0.3, "Detecting speakers...")
-        pipeline = get_diarization_pipeline()
         waveform, sample_rate = extract_audio_waveform(video_path)
-        diarization = pipeline({"waveform": waveform, "sample_rate": sample_rate})
+        diarization = get_diarization_pipeline()({"waveform": waveform, "sample_rate": sample_rate})
         narrator = narrator_label(diarization)
         blocks = group_by_speaker(whisper_segments, diarization)
 
@@ -927,11 +1124,30 @@ def transcribe_to_segments(
                 voice = preset_keys[alt_labels_seen.index(label) % len(preset_keys)]
                 block_assignments.append((start, end, voice))
 
+    release_transcription_models()
+
     report(0.4, f"Translating to {target_lang}...")
+    sentences = _regroup_into_sentences(whisper_segments)
+    # Shared across every sentence in this video, so names/recurring terms translated
+    # once stay consistent for the rest of it (see translate_text's terminology param).
+    terminology: dict[str, str] = {}
     rows = []
-    for sentence in _regroup_into_sentences(whisper_segments):
+    for i, sentence in enumerate(sentences):
         text = sentence["text"]
-        translated = translate_text(text, info.language, target_lang) if text else ""
+        prev_text = sentences[i - 1]["text"] if i > 0 else None
+        next_text = sentences[i + 1]["text"] if i + 1 < len(sentences) else None
+        translated = (
+            translate_text(
+                text,
+                info.language,
+                target_lang,
+                context=(prev_text, next_text),
+                target_seconds=sentence["end"] - sentence["start"],
+                terminology=terminology,
+            )
+            if text
+            else ""
+        )
         voice = ""
         # Diarization blocks are contiguous, non-overlapping ranges built from the same
         # whisper segments, so a sentence's owning block is whichever one contains its
@@ -1060,15 +1276,16 @@ def run_diarized_pipeline(video_path: str, target_lang: str = "pt", progress_cb=
     """
     report = _scaled_progress(progress_cb, 0.0, 0.35)
     report(0.15, "Transcribing...")
-    whisper = get_whisper_model()
-    segments, info = whisper.transcribe(video_path, beam_size=5, vad_filter=True)
+    segments, info = get_whisper_model().transcribe(video_path, beam_size=5, vad_filter=True)
     whisper_segments = list(segments)
+    del segments  # an exhausted faster-whisper generator can still hold the model alive
 
     report(0.6, "Detecting speakers...")
-    pipeline = get_diarization_pipeline()
     waveform, sample_rate = extract_audio_waveform(video_path)
-    diarization = pipeline({"waveform": waveform, "sample_rate": sample_rate})
+    diarization = get_diarization_pipeline()({"waveform": waveform, "sample_rate": sample_rate})
     report(1.0, "Done")
+
+    release_transcription_models()
 
     narrator = narrator_label(diarization)
     blocks = group_by_speaker(whisper_segments, diarization)

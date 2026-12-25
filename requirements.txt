@@ -22,15 +22,18 @@ fastapi
 uvicorn[standard]
 python-multipart
 
-# HTTP client for testing the vLLM-Omni OpenAI-compatible endpoint
+# HTTP client for testing the vLLM-Omni OpenAI-compatible endpoint, and for
+# pipeline_lib.py's LLM translation backends (Ollama/Groq -- see translate_text).
 requests
 
 # Local speech-to-text (video/source transcription)
 faster-whisper
 
-# Local offline translation used by app.py/pipeline_lib.py: facebook/nllb-200-1.3B
-# via transformers, covering ~200 languages from one model (see pipeline_lib.py's
-# NLLB_LANG_CODES). Runs on CPU. `transformers` and `torch` are already required elsewhere.
+# Local offline translation fallback (facebook/nllb-200-1.3B via transformers, ~200
+# languages from one model -- see pipeline_lib.py's NLLB_LANG_CODES). Runs on CPU.
+# `transformers` and `torch` are already required elsewhere. As of the LLM-based
+# translation path (translate_text preferring Ollama, then Groq), NLLB is now only the
+# offline-only safety net used when neither LLM backend is reachable -- see CLAUDE.md.
 sentencepiece
 
 # Local offline translation used only by the standalone scripts/08_translate_pt.py +
@@ -42,6 +45,11 @@ gradio
 
 # Reads HF_TOKEN from a local .env file (see README)
 python-dotenv
+
+# Used only by scripts/11_eval.py's measurement-only pipeline report: integrated
+# LUFS/true-peak loudness (pyloudnorm) and round-trip word-error-rate (jiwer).
+pyloudnorm
+jiwer
 
 # Speaker diarization (narrator vs. other speakers). Pinned to versions that still
 # support numpy<2 (required by funasr/voxcpm) and torch 2.5.x -- newer pyannote.audio
